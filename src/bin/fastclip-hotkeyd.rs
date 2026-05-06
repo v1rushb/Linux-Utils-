@@ -1,10 +1,10 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::collections::BTreeSet;
 use std::env;
 use std::process::{Command, Stdio};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, GrabMode, Keycode, ModMask};
 use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{ConnectionExt, GrabMode, Keycode, ModMask};
 use x11rb::rust_connection::RustConnection;
 
 const KEYSYM_PRINT: u32 = 0xff61;
@@ -19,13 +19,21 @@ const KEYSYM_AUDIO_PAUSE: u32 = 0x1008ff31;
 struct Binding {
     keycode: Keycode,
     command: &'static [&'static str],
+    mask_group: MaskGroup,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaskGroup {
+    Plain,
+    Super,
+    SuperShift,
 }
 
 fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
         Some("--help") | Some("-h") => {
             println!(
-                "Usage: fastclip-hotkeyd\n\nGrabs Mod+v, Mod+Print, and media transport keys on X11 and launches the configured helpers."
+                "Usage: fastclip-hotkeyd\n\nGrabs Mod+v, Mod+Print, Mod+Shift+Print, and media transport keys on X11 and launches the configured helpers."
             );
             return Ok(());
         }
@@ -57,6 +65,12 @@ fn run() -> Result<()> {
         ModMask::M4 | numlock,
         ModMask::M4 | ModMask::LOCK | numlock,
     ]);
+    let super_shift_masks = unique_masks([
+        ModMask::M4 | ModMask::SHIFT,
+        ModMask::M4 | ModMask::SHIFT | ModMask::LOCK,
+        ModMask::M4 | ModMask::SHIFT | numlock,
+        ModMask::M4 | ModMask::SHIFT | ModMask::LOCK | numlock,
+    ]);
     let plain_masks = unique_masks([
         ModMask::from(0u16),
         ModMask::LOCK,
@@ -68,10 +82,17 @@ fn run() -> Result<()> {
         Binding {
             keycode: clip_keycode,
             command: &["fastclip-menu"],
+            mask_group: MaskGroup::Super,
         },
         Binding {
             keycode: print_keycode,
             command: &["screenshot-crop"],
+            mask_group: MaskGroup::Super,
+        },
+        Binding {
+            keycode: print_keycode,
+            command: &["screenshot-crop", "--annotate"],
+            mask_group: MaskGroup::SuperShift,
         },
     ];
 
@@ -79,6 +100,7 @@ fn run() -> Result<()> {
         bindings.push(Binding {
             keycode,
             command: &["playerctl", "play-pause"],
+            mask_group: MaskGroup::Plain,
         });
     }
 
@@ -86,6 +108,7 @@ fn run() -> Result<()> {
         bindings.push(Binding {
             keycode,
             command: &["playerctl", "next"],
+            mask_group: MaskGroup::Plain,
         });
     }
 
@@ -93,15 +116,16 @@ fn run() -> Result<()> {
         bindings.push(Binding {
             keycode,
             command: &["playerctl", "previous"],
+            mask_group: MaskGroup::Plain,
         });
     }
 
     let mut grabbed = 0usize;
     for binding in &bindings {
-        let masks = if binding.keycode == clip_keycode || binding.keycode == print_keycode {
-            &super_masks
-        } else {
-            &plain_masks
+        let masks = match binding.mask_group {
+            MaskGroup::Plain => &plain_masks,
+            MaskGroup::Super => &super_masks,
+            MaskGroup::SuperShift => &super_shift_masks,
         };
 
         for mask in masks {

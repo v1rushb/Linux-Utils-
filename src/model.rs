@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::preview::{format_image_preview, format_uri_preview, normalize_text_preview};
 
-pub const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_HISTORY_ITEMS: usize = 250;
 
 #[derive(Debug, Clone)]
@@ -76,8 +76,8 @@ fn classify_kind(target: &str) -> &'static str {
     match target {
         "x-special/gnome-copied-files" => "files",
         "text/uri-list" => "uris",
-        "image/png" | "image/jpeg" => "image",
         "text/html" => "html",
+        _ if target.starts_with("image/") => "image",
         _ => "text",
     }
 }

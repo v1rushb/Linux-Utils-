@@ -1,34 +1,79 @@
 # fastclip
 
-Native X11 clipboard history for `dwm`, built in Rust with a centered GTK launcher.
+`fastclip` is a Rust-powered Linux clipboard and screenshot companion with an X11 clipboard daemon, a GTK history browser, and hotkey helpers for instant actions.
+
+## Highlights
+
+- Clipboard history for text, file lists, HTML, and images
+- `flameshot`-first screenshot flow with automatic clipboard copy
+- Real image previews in the history browser
+- Cyberpunk / neon GTK theme with compact and expanded modes
+- Global X11 hotkeys for clipboard, screenshots, and media transport keys
 
 ## Binaries
 
 - `fastclipd`: background clipboard daemon
-- `fastclip-menu`: centered clipboard picker UI
-- `fastclip-hotkeyd`: X11 global `Mod+v` hotkey helper
+- `fastclip-menu`: GTK clipboard browser and preview deck
+- `fastclip-hotkeyd`: X11 global hotkey helper
 
-## What It Stores
+## Screenshot Flow
+
+`scripts/screenshot-crop` is the screenshot entrypoint used by the hotkey layer.
+
+- Preferred backend: `flameshot`
+- Instant mode: `screenshot-crop --instant` for select-and-release capture
+- Annotate mode: `screenshot-crop --annotate` for the richer Flameshot editing UI before confirming
+- X11 mode: `flameshot gui --clipboard --path <file>` with `QT_QPA_PLATFORM=xcb`
+- Wayland fallback: `grim + slurp + wl-copy`
+- X11 fallback: `scrot + xclip`
+
+The intended flow is immediate:
+
+1. trigger screenshot
+2. drag/select the region
+3. release / accept the selection
+4. the image is saved and copied to the clipboard automatically
+
+No extra confirmation step is required on the preferred instant `flameshot` path.
+
+## Clipboard UI
+
+- Compact mode opens quickly for keyboard-first selection
+- `Alt+Enter` expands the right-side preview deck
+- Image history entries render real thumbnails in the list
+- Selected image entries render a scaled live preview in the detail pane
+- Text, HTML, URIs, and file lists render their captured payload directly
+- The daemon prefers file payloads first, image payloads second, and text payloads last so copied images preview as actual images instead of collapsing into text fallbacks
+
+## Supported Clipboard Targets
 
 - plain text
-- file URI lists
+- `text/html`
+- `text/uri-list`
 - `x-special/gnome-copied-files`
 - `image/png`
 - `image/jpeg`
+- `image/webp`
+- `image/gif`
+- `image/bmp`
+- `image/tiff`
 
 History is stored in SQLite under the XDG data directory.
 
-## Usage
+## Runtime Notes
 
-Run `fastclip-menu`. It starts `fastclipd` automatically if the daemon is not already running.
+- `fastclip-menu` starts `fastclipd` automatically if needed
+- `fastclip-hotkeyd` can grab `Mod+v`, `Mod+Print`, `Mod+Shift+Print`, and media transport keys directly on X11
+- For screenshot quality and UX, install `flameshot` on Arch Linux
+- For fallback support, keep `xclip` and `scrot` on X11 or `grim`, `slurp`, and `wl-copy` on Wayland
 
-For full-session history, start `fastclipd` when your X session starts and bind `fastclip-menu` to a `dwm` shortcut.
+## Public Repo Hygiene
 
-In the current session, `fastclip-hotkeyd` can grab `Mod+v` directly on X11 so the shortcut works even before a full `dwm` restart picks up the rebuilt config.
+The repository ignores local/runtime-only files such as:
 
-## UI Notes
+- build artifacts (`target/`)
+- environment files (`.env*`)
+- editor directories (`.idea/`, `.vscode/`)
+- logs, sqlite files, sockets, and swap files
 
-- the picker opens centered on screen
-- it supports type-to-filter and keyboard selection
-- fade-in works when the X session supports window opacity
-- blur is compositor-driven; install and configure a compositor such as `picom` if you want background blur behind the translucent window
+Before publishing changes, review the tracked files only. This project should not store personal paths, credentials, private URLs, API tokens, or local runtime state.

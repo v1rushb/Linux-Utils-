@@ -55,6 +55,10 @@ pub fn format_image_preview(target: &str, size_bytes: usize) -> String {
     let label = match target {
         "image/png" => "PNG image",
         "image/jpeg" => "JPEG image",
+        "image/webp" => "WEBP image",
+        "image/gif" => "GIF image",
+        "image/bmp" => "BMP image",
+        "image/tiff" => "TIFF image",
         _ => "Image",
     };
 

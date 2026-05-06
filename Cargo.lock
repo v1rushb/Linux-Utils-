@@ -190,6 +190,7 @@ dependencies = [
  "anyhow",
  "directories",
  "gdk",
+ "gdk-pixbuf",
  "glib",
  "gtk",
  "hex",

@@ -1,1 +1,13 @@
 /target
+/.env
+/.env.*
+/.direnv/
+/.idea/
+/.vscode/
+*.log
+*.sqlite
+*.sqlite3
+*.sock
+*.swp
+*.swo
+.DS_Store

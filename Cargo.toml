@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = "1.0"
 directories = "5.0"
 gdk = "0.18"
+gdk-pixbuf = "0.18"
 glib = "0.18"
 gtk = { version = "0.18", package = "gtk", features = ["v3_24"] }
 hex = "0.4"

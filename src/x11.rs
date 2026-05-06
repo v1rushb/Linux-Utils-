@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
 use std::sync::mpsc::Sender;
 
+use x11rb::COPY_DEPTH_FROM_PARENT;
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
 use x11rb::protocol::xfixes;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, Property, Window, WindowClass,
 };
-use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
-use x11rb::COPY_DEPTH_FROM_PARENT;
 
 use crate::model::{CapturedItem, MAX_CAPTURE_BYTES};
 
@@ -28,6 +28,10 @@ struct Atoms {
     gnome_copied_files: Atom,
     image_png: Atom,
     image_jpeg: Atom,
+    image_webp: Atom,
+    image_gif: Atom,
+    image_bmp: Atom,
+    image_tiff: Atom,
     text_html: Atom,
 }
 
@@ -85,6 +89,10 @@ impl X11Monitor {
             gnome_copied_files: intern_atom(&conn, "x-special/gnome-copied-files")?,
             image_png: intern_atom(&conn, "image/png")?,
             image_jpeg: intern_atom(&conn, "image/jpeg")?,
+            image_webp: intern_atom(&conn, "image/webp")?,
+            image_gif: intern_atom(&conn, "image/gif")?,
+            image_bmp: intern_atom(&conn, "image/bmp")?,
+            image_tiff: intern_atom(&conn, "image/tiff")?,
             text_html: intern_atom(&conn, "text/html")?,
         };
 
@@ -124,26 +132,23 @@ impl X11Monitor {
 
     fn capture_current(&mut self, timestamp: u32) -> Result<Option<CapturedItem>> {
         let offered = self.read_target_atoms(timestamp).unwrap_or_default();
-        let mut tried = Vec::new();
-        let preferred = self.preferred_targets();
+        let file_targets = self.file_targets();
+        let image_targets = self.image_targets();
+        let text_targets = self.text_targets();
+        let groups = [
+            file_targets.as_slice(),
+            image_targets.as_slice(),
+            text_targets.as_slice(),
+        ];
 
-        if let Some((atom, name)) = preferred
-            .iter()
-            .copied()
-            .find(|(atom, _)| offered.contains(atom))
-        {
-            tried.push(atom);
-            if let Some(item) = self.capture_target(atom, name, timestamp)? {
-                return Ok(Some(item));
-            }
-        }
-
-        for (atom, name) in preferred {
-            if tried.contains(&atom) {
-                continue;
-            }
-            if let Some(item) = self.capture_target(atom, name, timestamp)? {
-                return Ok(Some(item));
+        for group in groups {
+            for (atom, name) in group.iter().copied() {
+                if !offered.is_empty() && !offered.contains(&atom) {
+                    continue;
+                }
+                if let Some(item) = self.capture_target(atom, name, timestamp)? {
+                    return Ok(Some(item));
+                }
             }
         }
 
@@ -322,21 +327,35 @@ impl X11Monitor {
         }))
     }
 
-    fn preferred_targets(&self) -> [(Atom, &'static str); 10] {
+    fn file_targets(&self) -> [(Atom, &'static str); 2] {
         [
             (
                 self.atoms.gnome_copied_files,
                 "x-special/gnome-copied-files",
             ),
             (self.atoms.text_uri_list, "text/uri-list"),
+        ]
+    }
+
+    fn image_targets(&self) -> [(Atom, &'static str); 6] {
+        [
+            (self.atoms.image_png, "image/png"),
+            (self.atoms.image_jpeg, "image/jpeg"),
+            (self.atoms.image_webp, "image/webp"),
+            (self.atoms.image_gif, "image/gif"),
+            (self.atoms.image_bmp, "image/bmp"),
+            (self.atoms.image_tiff, "image/tiff"),
+        ]
+    }
+
+    fn text_targets(&self) -> [(Atom, &'static str); 6] {
+        [
             (self.atoms.utf8_string, "UTF8_STRING"),
             (self.atoms.text_plain_utf8, "text/plain;charset=utf-8"),
             (self.atoms.text_plain, "text/plain"),
             (self.atoms.string, "STRING"),
             (self.atoms.text, "TEXT"),
             (self.atoms.text_html, "text/html"),
-            (self.atoms.image_png, "image/png"),
-            (self.atoms.image_jpeg, "image/jpeg"),
         ]
     }
 }

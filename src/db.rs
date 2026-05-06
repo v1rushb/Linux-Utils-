@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::model::{CapturedItem, HistoryItem, StoredItem, MAX_HISTORY_ITEMS};
+use crate::model::{CapturedItem, HistoryItem, MAX_HISTORY_ITEMS, StoredItem};
 
 pub struct HistoryDb {
     conn: Connection,

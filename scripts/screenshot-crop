@@ -1,15 +1,39 @@
 #!/bin/sh
 set -eu
 
+mode="instant"
+
+case "${1-}" in
+    --annotate)
+        mode="annotate"
+        shift
+        ;;
+    --instant)
+        mode="instant"
+        shift
+        ;;
+esac
+
 if [ "${1-}" = "--help" ] || [ "${1-}" = "-h" ]; then
-    printf '%s\n' 'Usage: screenshot-crop' '' 'Interactively crop a screenshot on X11, save it under Pictures/Screenshots, and copy it to the clipboard.'
+    printf '%s\n' \
+        'Usage: screenshot-crop' \
+        '' \
+        'Capture a selected area, save it under Pictures/Screenshots, and copy it to the clipboard automatically.' \
+        '' \
+        'Modes:' \
+        '  --instant   select and release for immediate save + clipboard copy (default)' \
+        '  --annotate  keep the richer Flameshot editing UI before confirming save + clipboard copy' \
+        '' \
+        'Preferred backend: flameshot (feature-rich, instant copy-on-select).' \
+        'Fallbacks: grim+slurp+wl-copy on Wayland, scrot+xclip on X11.'
     exit 0
 fi
 
-if ! command -v scrot >/dev/null 2>&1; then
-    printf '%s\n' 'screenshot-crop: scrot is not installed' >&2
-    exit 1
-fi
+notify_failure() {
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u normal 'fastclip screenshot' "$1" >/dev/null 2>&1 || true
+    fi
+}
 
 pictures_dir=""
 if command -v xdg-user-dir >/dev/null 2>&1; then
@@ -26,12 +50,66 @@ mkdir -p "$target_dir"
 filename="$(date +'%Y-%m-%d_%H-%M-%S').png"
 target_file="$target_dir/$filename"
 
-if scrot -s -f "$target_file"; then
-    if [ -s "$target_file" ] && command -v xclip >/dev/null 2>&1; then
-        xclip -selection clipboard -t image/png -i "$target_file" || true
+capture_with_flameshot() {
+    if ! command -v flameshot >/dev/null 2>&1; then
+        return 127
     fi
+
+    rm -f "$target_file"
+
+    if [ "$mode" = "annotate" ]; then
+        accept_mode=""
+    else
+        accept_mode="--accept-on-select"
+    fi
+
+    if [ "${XDG_SESSION_TYPE-}" = "wayland" ]; then
+        flameshot gui --clipboard --path "$target_file" $accept_mode
+    else
+        env QT_QPA_PLATFORM=xcb XDG_SESSION_TYPE=x11 flameshot gui --clipboard --path "$target_file" $accept_mode
+    fi
+}
+
+capture_with_wayland_fallback() {
+    if ! command -v grim >/dev/null 2>&1 || ! command -v slurp >/dev/null 2>&1 || ! command -v wl-copy >/dev/null 2>&1; then
+        return 127
+    fi
+
+    geometry="$(slurp)" || return 1
+    grim -g "$geometry" "$target_file" || return 1
+    wl-copy < "$target_file" || return 1
+}
+
+capture_with_x11_fallback() {
+    if ! command -v scrot >/dev/null 2>&1 || ! command -v xclip >/dev/null 2>&1; then
+        return 127
+    fi
+
+    scrot -s -f "$target_file" || return 1
+    xclip -selection clipboard -t image/png -i "$target_file" || return 1
+}
+
+if capture_with_flameshot; then
+    [ -s "$target_file" ] || {
+        rm -f "$target_file"
+        notify_failure 'Flameshot finished but no screenshot was saved.'
+        exit 1
+    }
     exit 0
 fi
 
 rm -f "$target_file"
+
+if [ "${XDG_SESSION_TYPE-}" = "wayland" ]; then
+    if capture_with_wayland_fallback; then
+        exit 0
+    fi
+else
+    if capture_with_x11_fallback; then
+        exit 0
+    fi
+fi
+
+rm -f "$target_file"
+notify_failure 'No compatible screenshot backend succeeded. Install flameshot for the best experience.'
 exit 1

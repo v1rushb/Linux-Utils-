@@ -1,7 +1,7 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use fastclip::db::HistoryDb;
 use fastclip::paths::AppPaths;
-use fastclip::protocol::{read_request, write_response, Request, Response};
+use fastclip::protocol::{Request, Response, read_request, write_response};
 use fastclip::x11::run_monitor;
 use std::fs;
 use std::os::unix::net::{UnixListener, UnixStream};
