@@ -1,0 +1,30 @@
+[package]
+name = "fastclip"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+directories = "5.0"
+gdk = "0.18"
+glib = "0.18"
+gtk = { version = "0.18", package = "gtk", features = ["v3_24"] }
+hex = "0.4"
+rusqlite = "0.32"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+x11-clipboard = "0.9"
+x11rb = { version = "0.13", features = ["xfixes"] }
+
+[[bin]]
+name = "fastclipd"
+path = "src/bin/fastclipd.rs"
+
+[[bin]]
+name = "fastclip-menu"
+path = "src/bin/fastclip-menu.rs"
+
+[[bin]]
+name = "fastclip-hotkeyd"
+path = "src/bin/fastclip-hotkeyd.rs"

@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+if [ -z "${DISPLAY-}" ]; then
+    exit 0
+fi
+
+setxkbmap -layout us,ara -option '' -option terminate:ctrl_alt_bksp,caps:capslock
+
+if command -v fcitx5-remote >/dev/null 2>&1; then
+    (
+        tries=0
+        while [ "$tries" -lt 10 ]; do
+            if fcitx5-remote --check >/dev/null 2>&1; then
+                fcitx5-remote -r >/dev/null 2>&1 || true
+                fcitx5-remote -o >/dev/null 2>&1 || true
+                fcitx5-remote -s keyboard-us >/dev/null 2>&1 || true
+                exit 0
+            fi
+            tries=$((tries + 1))
+            sleep 1
+        done
+    ) &
+fi

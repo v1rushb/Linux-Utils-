@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+if [ "${1-}" = "--help" ] || [ "${1-}" = "-h" ]; then
+    printf '%s\n' 'Usage: screenshot-crop' '' 'Interactively crop a screenshot on X11, save it under Pictures/Screenshots, and copy it to the clipboard.'
+    exit 0
+fi
+
+if ! command -v scrot >/dev/null 2>&1; then
+    printf '%s\n' 'screenshot-crop: scrot is not installed' >&2
+    exit 1
+fi
+
+pictures_dir=""
+if command -v xdg-user-dir >/dev/null 2>&1; then
+    pictures_dir="$(xdg-user-dir PICTURES 2>/dev/null || true)"
+fi
+
+if [ -z "$pictures_dir" ] || [ "$pictures_dir" = "$HOME" ]; then
+    pictures_dir="$HOME/Pictures"
+fi
+
+target_dir="$pictures_dir/Screenshots"
+mkdir -p "$target_dir"
+
+filename="$(date +'%Y-%m-%d_%H-%M-%S').png"
+target_file="$target_dir/$filename"
+
+if scrot -s -f "$target_file"; then
+    if [ -s "$target_file" ] && command -v xclip >/dev/null 2>&1; then
+        xclip -selection clipboard -t image/png -i "$target_file" || true
+    fi
+    exit 0
+fi
+
+rm -f "$target_file"
+exit 1

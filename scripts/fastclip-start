@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+if [ -z "${DISPLAY-}" ]; then
+    exit 0
+fi
+
+daemon_bin="${FASTCLIPD_BIN:-$HOME/bin/fastclipd}"
+if [ ! -x "$daemon_bin" ]; then
+    daemon_bin="$(command -v fastclipd 2>/dev/null || true)"
+fi
+
+if [ -z "$daemon_bin" ] || [ ! -x "$daemon_bin" ]; then
+    exit 1
+fi
+
+hotkey_bin="${FASTCLIP_HOTKEYD_BIN:-$HOME/bin/fastclip-hotkeyd}"
+if [ ! -x "$hotkey_bin" ]; then
+    hotkey_bin="$(command -v fastclip-hotkeyd 2>/dev/null || true)"
+fi
+
+if ! pgrep -u "$(id -un)" -x fastclipd >/dev/null 2>&1; then
+    "$daemon_bin" >/tmp/fastclipd.log 2>&1 &
+fi
+
+if [ -n "$hotkey_bin" ] && [ -x "$hotkey_bin" ] && ! pgrep -u "$(id -un)" -f "$hotkey_bin" >/dev/null 2>&1; then
+    "$hotkey_bin" >/tmp/fastclip-hotkeyd.log 2>&1 &
+fi
