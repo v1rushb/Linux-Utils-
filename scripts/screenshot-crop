@@ -35,6 +35,30 @@ notify_failure() {
     fi
 }
 
+detect_backend() {
+    if [ -n "${DISPLAY-}" ] && command -v xset >/dev/null 2>&1 && xset q >/dev/null 2>&1; then
+        printf '%s\n' 'x11'
+        return 0
+    fi
+
+    if [ -n "${WAYLAND_DISPLAY-}" ]; then
+        printf '%s\n' 'wayland'
+        return 0
+    fi
+
+    if [ "${XDG_SESSION_TYPE-}" = 'wayland' ]; then
+        printf '%s\n' 'wayland'
+        return 0
+    fi
+
+    if [ -n "${DISPLAY-}" ]; then
+        printf '%s\n' 'x11'
+        return 0
+    fi
+
+    printf '%s\n' 'unknown'
+}
+
 pictures_dir=""
 if command -v xdg-user-dir >/dev/null 2>&1; then
     pictures_dir="$(xdg-user-dir PICTURES 2>/dev/null || true)"
@@ -49,6 +73,7 @@ mkdir -p "$target_dir"
 
 filename="$(date +'%Y-%m-%d_%H-%M-%S').png"
 target_file="$target_dir/$filename"
+backend="$(detect_backend)"
 
 capture_with_flameshot() {
     if ! command -v flameshot >/dev/null 2>&1; then
@@ -63,7 +88,7 @@ capture_with_flameshot() {
         accept_mode="--accept-on-select"
     fi
 
-    if [ "${XDG_SESSION_TYPE-}" = "wayland" ]; then
+    if [ "$backend" = "wayland" ]; then
         flameshot gui --clipboard --path "$target_file" $accept_mode
     else
         env QT_QPA_PLATFORM=xcb XDG_SESSION_TYPE=x11 flameshot gui --clipboard --path "$target_file" $accept_mode
@@ -100,7 +125,7 @@ fi
 
 rm -f "$target_file"
 
-if [ "${XDG_SESSION_TYPE-}" = "wayland" ]; then
+if [ "$backend" = "wayland" ]; then
     if capture_with_wayland_fallback; then
         exit 0
     fi

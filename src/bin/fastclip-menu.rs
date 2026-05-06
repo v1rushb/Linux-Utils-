@@ -13,7 +13,7 @@ use gtk::prelude::*;
 use gtk::{
     Align, Box as GtkBox, CssProvider, Entry, Image, Label, ListBox, ListBoxRow, Orientation,
     PolicyType, Revealer, RevealerTransitionType, ScrolledWindow, SelectionMode, Stack,
-    StackTransitionType, StyleContext, Window, WindowPosition, WindowType,
+    StackTransitionType, StyleContext, TextView, Window, WindowPosition, WindowType,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -53,7 +53,7 @@ struct DetailWidgets {
     meta: Label,
     stack: Stack,
     placeholder: Label,
-    text: Label,
+    text: TextView,
     image: Image,
     hint: Label,
 }
@@ -176,6 +176,9 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
         "Search text, files, or screenshots. Image entries render live previews and restore instantly.",
     ));
     subtitle.set_halign(Align::Start);
+    subtitle.set_line_wrap(true);
+    subtitle.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+    subtitle.set_max_width_chars(72);
     subtitle.style_context().add_class("fastclip-subtitle");
 
     title_box.pack_start(&title, false, false, 0);
@@ -231,6 +234,10 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
     let detail_title = Label::new(Some("Neural Preview"));
     detail_title.set_xalign(0.0);
     detail_title.set_line_wrap(true);
+    detail_title.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+    detail_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    detail_title.set_lines(2);
+    detail_title.set_max_width_chars(40);
     detail_title
         .style_context()
         .add_class("fastclip-detail-title");
@@ -254,6 +261,8 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
     ));
     placeholder.set_xalign(0.0);
     placeholder.set_line_wrap(true);
+    placeholder.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+    placeholder.set_max_width_chars(48);
     placeholder
         .style_context()
         .add_class("fastclip-detail-placeholder");
@@ -261,15 +270,19 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
 
     let text_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     text_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+    text_scroll.set_min_content_width(DETAIL_PREVIEW_WIDTH);
     text_scroll
         .style_context()
         .add_class("fastclip-detail-text-scroll");
 
-    let detail_text = Label::new(None);
-    detail_text.set_xalign(0.0);
-    detail_text.set_yalign(0.0);
-    detail_text.set_line_wrap(true);
-    detail_text.set_selectable(true);
+    let detail_text = TextView::new();
+    detail_text.set_editable(false);
+    detail_text.set_cursor_visible(false);
+    detail_text.set_wrap_mode(gtk::WrapMode::WordChar);
+    detail_text.set_left_margin(8);
+    detail_text.set_right_margin(8);
+    detail_text.set_top_margin(8);
+    detail_text.set_bottom_margin(8);
     detail_text
         .style_context()
         .add_class("fastclip-detail-text");
@@ -297,6 +310,8 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
     ));
     detail_hint.set_xalign(0.0);
     detail_hint.set_line_wrap(true);
+    detail_hint.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+    detail_hint.set_max_width_chars(48);
     detail_hint
         .style_context()
         .add_class("fastclip-detail-hint");
@@ -349,8 +364,12 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
     {
         let details = details.clone();
         let state = state.clone();
+        let scroll = scroll.clone();
         list.connect_row_selected(move |list, _| {
             refresh_details(list, &state, &details);
+            if let Some(row) = list.selected_row() {
+                scroll_row_into_view(&scroll, &row);
+            }
         });
     }
 
@@ -547,6 +566,7 @@ fn render_rows(
 
     if let Some(row) = list.row_at_index(0) {
         list.select_row(Some(&row));
+        row.grab_focus();
     }
 
     refresh_details(list, state, details);
@@ -594,6 +614,7 @@ fn build_row(item: &HistoryItem, state: &PickerState) -> ListBoxRow {
     preview.set_xalign(0.0);
     preview.set_line_wrap(false);
     preview.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    preview.set_max_width_chars(72);
     preview.style_context().add_class("fastclip-preview");
 
     let meta = Label::new(Some(&format!(
@@ -647,6 +668,10 @@ fn refresh_details(list: &ListBox, state: &PickerState, details: &DetailWidgets)
         details.placeholder.set_text(
             "Expanded mode turns the clipboard into a preview deck. Pick an image to see a live render or a text item to inspect the real payload.",
         );
+        set_detail_text(
+            &details.text,
+            "Move through the history rail to inspect the full payload here.",
+        );
         details.hint.set_text(
             "Enter restores the selected payload. Alt+Enter collapses or expands the preview pane.",
         );
@@ -676,7 +701,8 @@ fn refresh_details(list: &ListBox, state: &PickerState, details: &DetailWidgets)
                         .set_text("Image payload preview is scaled to fit. Enter restores the original bitmap to the clipboard.");
                     details.stack.set_visible_child_name("image");
                 } else {
-                    details.text.set_text(
+                    set_detail_text(
+                        &details.text,
                         "The image payload was captured successfully, but GTK could not decode a preview for it. Restoring the clipboard item will still preserve the original bytes.",
                     );
                     details
@@ -685,9 +711,7 @@ fn refresh_details(list: &ListBox, state: &PickerState, details: &DetailWidgets)
                     details.stack.set_visible_child_name("text");
                 }
             } else {
-                details
-                    .text
-                    .set_text(&detail_text_from_item(&item, &stored));
+                set_detail_text(&details.text, &detail_text_from_item(&item, &stored));
                 details
                     .hint
                     .set_text("Text, HTML, file lists, and URIs show the captured payload directly. Enter restores the exact original target.");
@@ -811,6 +835,12 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     out
 }
 
+fn set_detail_text(view: &TextView, text: &str) {
+    if let Some(buffer) = view.buffer() {
+        buffer.set_text(text);
+    }
+}
+
 fn matches_query(item: &HistoryItem, query: &str) -> bool {
     if query.is_empty() {
         return true;
@@ -836,7 +866,32 @@ fn move_selection(list: &ListBox, delta: i32) {
 
     if let Some(row) = list.row_at_index(next) {
         list.select_row(Some(&row));
+        row.grab_focus();
     }
+}
+
+fn scroll_row_into_view(scroll: &ScrolledWindow, row: &ListBoxRow) {
+    let adjustment = scroll.vadjustment();
+    let allocation = row.allocation();
+    let row_top = allocation.y() as f64;
+    let row_bottom = row_top + allocation.height() as f64;
+    let current = adjustment.value();
+    let page_size = adjustment.page_size();
+    let lower = adjustment.lower();
+    let upper = adjustment.upper();
+    let visible_top = current;
+    let visible_bottom = current + page_size;
+
+    let next = if row_top < visible_top {
+        row_top
+    } else if row_bottom > visible_bottom {
+        row_bottom - page_size
+    } else {
+        return;
+    };
+
+    let clamped = next.clamp(lower, (upper - page_size).max(lower));
+    adjustment.set_value(clamped);
 }
 
 fn activate_selected(

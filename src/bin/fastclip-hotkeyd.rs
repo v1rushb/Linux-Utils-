@@ -55,8 +55,10 @@ fn run() -> Result<()> {
     let clip_keycode = find_keycode(&conn, KEYSYM_V_LOWER)
         .or_else(|| find_keycode(&conn, KEYSYM_V_UPPER))
         .ok_or_else(|| anyhow!("failed to resolve the V keycode"))?;
-    let print_keycode = find_keycode(&conn, KEYSYM_PRINT)
-        .ok_or_else(|| anyhow!("failed to resolve the Print keycode"))?;
+    let print_keycodes = find_all_keycodes(&conn, &[KEYSYM_PRINT]);
+    if print_keycodes.is_empty() {
+        return Err(anyhow!("failed to resolve any Print keycode"));
+    }
     let numlock = numlock_mask(&conn)?;
 
     let super_masks = unique_masks([
@@ -78,23 +80,24 @@ fn run() -> Result<()> {
         ModMask::LOCK | numlock,
     ]);
 
-    let mut bindings = vec![
-        Binding {
-            keycode: clip_keycode,
-            command: &["fastclip-menu"],
-            mask_group: MaskGroup::Super,
-        },
-        Binding {
-            keycode: print_keycode,
+    let mut bindings = vec![Binding {
+        keycode: clip_keycode,
+        command: &["fastclip-menu"],
+        mask_group: MaskGroup::Super,
+    }];
+
+    for keycode in print_keycodes {
+        bindings.push(Binding {
+            keycode,
             command: &["screenshot-crop"],
             mask_group: MaskGroup::Super,
-        },
-        Binding {
-            keycode: print_keycode,
+        });
+        bindings.push(Binding {
+            keycode,
             command: &["screenshot-crop", "--annotate"],
             mask_group: MaskGroup::SuperShift,
-        },
-    ];
+        });
+    }
 
     for keycode in find_all_keycodes(&conn, &[KEYSYM_AUDIO_PLAY, KEYSYM_AUDIO_PAUSE]) {
         bindings.push(Binding {
