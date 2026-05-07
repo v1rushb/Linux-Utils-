@@ -98,6 +98,11 @@ fn handle_client(stream: UnixStream, db: &HistoryDb, clipboard: &Clipboard) -> R
         Request::List { limit } => Response::List {
             items: db.list_items(limit)?,
         },
+        Request::SetClipboard { target, data } => {
+            let target = clipboard.setter.get_atom(&target)?;
+            clipboard.store(clipboard.setter.atoms.clipboard, target, data)?;
+            Response::Ok
+        }
         Request::Select { id } => match db.get_item(id)? {
             Some(item) => {
                 let target = clipboard.setter.get_atom(&item.target)?;
@@ -106,6 +111,36 @@ fn handle_client(stream: UnixStream, db: &HistoryDb, clipboard: &Clipboard) -> R
             }
             None => Response::Error {
                 message: format!("history item {id} not found"),
+            },
+        },
+        Request::SelectSlot { slot } => match db.get_slot_item_id(slot)? {
+            Some(item_id) => match db.get_item(item_id)? {
+                Some(item) => {
+                    let target = clipboard.setter.get_atom(&item.target)?;
+                    clipboard.store(clipboard.setter.atoms.clipboard, target, item.data)?;
+                    Response::Ok
+                }
+                None => Response::Error {
+                    message: format!("slot {slot} points to a missing history item"),
+                },
+            },
+            None => Response::Error {
+                message: format!("slot {slot} is empty"),
+            },
+        },
+        Request::ExpandSnippet { trigger } => match db.find_snippet_item_id(&trigger)? {
+            Some(item_id) => match db.get_item(item_id)? {
+                Some(item) => {
+                    let target = clipboard.setter.get_atom(&item.target)?;
+                    clipboard.store(clipboard.setter.atoms.clipboard, target, item.data)?;
+                    Response::Ok
+                }
+                None => Response::Error {
+                    message: format!("snippet {trigger} points to a missing history item"),
+                },
+            },
+            None => Response::Error {
+                message: format!("snippet {trigger} not found"),
             },
         },
     };

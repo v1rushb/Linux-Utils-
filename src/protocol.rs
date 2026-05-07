@@ -13,6 +13,9 @@ pub enum Request {
     Ping,
     List { limit: usize },
     Select { id: i64 },
+    SelectSlot { slot: u8 },
+    ExpandSnippet { trigger: String },
+    SetClipboard { target: String, data: Vec<u8> },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

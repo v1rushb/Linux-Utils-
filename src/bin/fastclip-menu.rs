@@ -13,14 +13,15 @@ use gdk_pixbuf::{
 use glib::{ControlFlow, Propagation, timeout_add_local};
 use gtk::prelude::*;
 use gtk::{
-    Align, Box as GtkBox, Button, CssProvider, Entry, EventBox, GestureDrag, Image, Label, ListBox,
-    ListBoxRow, Orientation, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow,
-    SelectionMode, Stack, StackTransitionType, StyleContext, TextView, Window, WindowPosition,
-    WindowType,
+    Align, Box as GtkBox, Button, CssProvider, Dialog, Entry, EventBox, GestureDrag, Image, Label,
+    ListBox, ListBoxRow, Orientation, PolicyType, ResponseType, Revealer, RevealerTransitionType,
+    ScrolledWindow, SelectionMode, Stack, StackTransitionType, StyleContext, TextView, Window,
+    WindowPosition, WindowType,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -45,8 +46,12 @@ const THOROUGH_PREVIEW_MAX_ZOOM: f64 = 6.0;
 
 #[derive(Clone)]
 struct PickerState {
+    paths: AppPaths,
+    window: Window,
     db: Rc<HistoryDb>,
-    all_items: Rc<Vec<HistoryItem>>,
+    all_items: Rc<RefCell<Vec<HistoryItem>>>,
+    footer: Rc<RefCell<Option<Label>>>,
+    query: Rc<RefCell<String>>,
     filtered_items: Rc<RefCell<Vec<HistoryItem>>>,
     row_images: Rc<RefCell<HashMap<i64, Option<Pixbuf>>>>,
     detail_images: Rc<RefCell<HashMap<i64, Option<Pixbuf>>>>,
@@ -54,10 +59,22 @@ struct PickerState {
 }
 
 #[derive(Clone)]
+struct PinnedWidgets {
+    revealer: Revealer,
+    list: ListBox,
+    count: Label,
+    remove_button: Button,
+    syncing: Rc<Cell<bool>>,
+}
+
+#[derive(Clone)]
 struct DetailWidgets {
     shell: GtkBox,
     title: Label,
     meta: Label,
+    action_panel: GtkBox,
+    action_list: ListBox,
+    action_items: Rc<RefCell<Vec<DetailActionSpec>>>,
     stack: Stack,
     placeholder: Label,
     text: TextView,
@@ -74,6 +91,28 @@ struct EntryStyle {
     row_class: &'static str,
     thumb_class: &'static str,
     badge_class: &'static str,
+}
+
+#[derive(Clone)]
+struct DetailActionSpec {
+    kind: DetailActionKind,
+    shortcut: &'static str,
+    title: String,
+    detail: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailActionKind {
+    TogglePin,
+    AssignSlot,
+    AssignSnippet,
+    CopyPlain,
+    CopyCode,
+    CopyPaths,
+    Open,
+    Ocr,
+    Qr,
+    Edit,
 }
 
 #[derive(Clone)]
@@ -217,8 +256,12 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
     window.style_context().add_class("fastclip-window");
 
     let state = PickerState {
+        paths: paths.clone(),
+        window: window.clone(),
         db,
-        all_items: Rc::new(items),
+        all_items: Rc::new(RefCell::new(items)),
+        footer: Rc::new(RefCell::new(None)),
+        query: Rc::new(RefCell::new(String::new())),
         filtered_items: Rc::new(RefCell::new(Vec::new())),
         row_images: Rc::new(RefCell::new(HashMap::new())),
         detail_images: Rc::new(RefCell::new(HashMap::new())),
@@ -249,6 +292,63 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
 
     let body = GtkBox::new(Orientation::Horizontal, 18);
 
+    let pins_revealer = Revealer::new();
+    pins_revealer.set_transition_type(RevealerTransitionType::SlideRight);
+    pins_revealer.set_transition_duration(170);
+    pins_revealer.set_reveal_child(false);
+
+    let pins_shell = GtkBox::new(Orientation::Vertical, 10);
+    pins_shell.set_size_request(236, -1);
+    pins_shell.style_context().add_class("fastclip-pins-shell");
+
+    let pins_header = GtkBox::new(Orientation::Horizontal, 8);
+    let pins_title = Label::new(Some("Pins"));
+    pins_title.set_halign(Align::Start);
+    pins_title.style_context().add_class("fastclip-pins-title");
+
+    let pins_count = Label::new(Some("0"));
+    pins_count.set_halign(Align::End);
+    pins_count.set_hexpand(true);
+    pins_count.style_context().add_class("fastclip-pins-count");
+
+    let unpin_button = Button::with_label("Clear");
+    unpin_button.set_can_focus(false);
+    unpin_button.set_focus_on_click(false);
+    unpin_button.set_tooltip_text(Some("Unpin selected item"));
+    unpin_button
+        .style_context()
+        .add_class("fastclip-pins-remove");
+    unpin_button.set_sensitive(false);
+
+    pins_header.pack_start(&pins_title, false, false, 0);
+    pins_header.pack_start(&pins_count, true, true, 0);
+    pins_header.pack_start(&unpin_button, false, false, 0);
+
+    let pins_list = ListBox::new();
+    pins_list.set_selection_mode(SelectionMode::Single);
+    pins_list.set_activate_on_single_click(true);
+    pins_list.style_context().add_class("fastclip-pins-list");
+
+    let pins_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    pins_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+    pins_scroll.set_min_content_height(COMPACT_LIST_HEIGHT);
+    pins_scroll
+        .style_context()
+        .add_class("fastclip-pins-scroll");
+    pins_scroll.add(&pins_list);
+
+    pins_shell.pack_start(&pins_header, false, false, 0);
+    pins_shell.pack_start(&pins_scroll, true, true, 0);
+    pins_revealer.add(&pins_shell);
+
+    let pinned = PinnedWidgets {
+        revealer: pins_revealer.clone(),
+        list: pins_list.clone(),
+        count: pins_count.clone(),
+        remove_button: unpin_button.clone(),
+        syncing: Rc::new(Cell::new(false)),
+    };
+
     let left_column = GtkBox::new(Orientation::Vertical, 10);
     left_column.set_hexpand(true);
     left_column.set_vexpand(true);
@@ -267,6 +367,7 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
     let footer = Label::new(None);
     footer.set_halign(Align::Start);
     footer.style_context().add_class("fastclip-footer");
+    *state.footer.borrow_mut() = Some(footer.clone());
 
     left_column.pack_start(&scroll, true, true, 0);
     left_column.pack_start(&footer, false, false, 0);
@@ -379,12 +480,34 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
     image_box.pack_start(&detail_image, true, true, 0);
     preview_stack.add_named(&image_box, "image");
 
+    let action_panel = GtkBox::new(Orientation::Vertical, 8);
+    action_panel.set_size_request(148, -1);
+    action_panel
+        .style_context()
+        .add_class("fastclip-detail-action-panel");
+
+    let action_list = ListBox::new();
+    action_list.set_selection_mode(SelectionMode::Single);
+    action_list.set_activate_on_single_click(true);
+    action_list.set_can_focus(false);
+    action_list
+        .style_context()
+        .add_class("fastclip-detail-action-list");
+
+    let action_items = Rc::new(RefCell::new(Vec::new()));
+    action_panel.pack_start(&action_list, true, true, 0);
+
+    let detail_body = GtkBox::new(Orientation::Horizontal, 12);
+    detail_body.pack_start(&action_panel, false, false, 0);
+    detail_body.pack_start(&preview_stack, true, true, 0);
+
     detail_shell.pack_start(&detail_title, false, false, 0);
     detail_shell.pack_start(&detail_meta, false, false, 0);
     detail_shell.pack_start(&detail_actions, false, false, 0);
-    detail_shell.pack_start(&preview_stack, true, true, 0);
+    detail_shell.pack_start(&detail_body, true, true, 0);
     detail_revealer.add(&detail_shell);
 
+    body.pack_start(&pins_revealer, false, false, 0);
     body.pack_start(&left_column, true, true, 0);
     body.pack_start(&detail_revealer, false, false, 0);
 
@@ -398,6 +521,9 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
         shell: detail_shell.clone(),
         title: detail_title,
         meta: detail_meta,
+        action_panel,
+        action_list,
+        action_items,
         stack: preview_stack,
         placeholder,
         text: detail_text,
@@ -407,12 +533,42 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
         action_secondary,
     };
 
-    render_rows(&list, &footer, &details, &state, expanded.get(), "");
+    {
+        let pinned = pinned.clone();
+        let list = list.clone();
+        let state = state.clone();
+        let details = details.clone();
+        let expanded = expanded.clone();
+        let action_list = details.action_list.clone();
+        action_list.connect_row_activated(move |_, row| {
+            if let Err(err) = execute_detail_action_index(
+                row.index() as usize,
+                &list,
+                &state,
+                &pinned,
+                &details,
+                expanded.get(),
+            ) {
+                set_footer_message(&state, &format!("Action failed: {err}"));
+            }
+        });
+    }
+
+    render_rows(
+        &list,
+        &footer,
+        &details,
+        &pinned,
+        &state,
+        expanded.get(),
+        "",
+    );
 
     {
         let list = list.clone();
         let footer = footer.clone();
         let details = details.clone();
+        let pinned = pinned.clone();
         let state = state.clone();
         let expanded = expanded.clone();
         entry.connect_changed(move |entry| {
@@ -420,6 +576,7 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
                 &list,
                 &footer,
                 &details,
+                &pinned,
                 &state,
                 expanded.get(),
                 entry.text().as_str(),
@@ -429,13 +586,46 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
 
     {
         let details = details.clone();
+        let pinned = pinned.clone();
         let state = state.clone();
         let scroll = scroll.clone();
         let expanded = expanded.clone();
         list.connect_row_selected(move |list, _| {
             refresh_details(list, &state, &details, expanded.get());
+            sync_pinned_selection(&pinned, &state, selected_item_id(list, &state));
             if let Some(row) = list.selected_row() {
                 scroll_row_into_view(&scroll, &row);
+            }
+        });
+    }
+
+    {
+        let list = list.clone();
+        let scroll = scroll.clone();
+        let state = state.clone();
+        let pinned = pinned.clone();
+        pins_list.connect_row_selected(move |_, row| {
+            let item_id = row.and_then(pin_item_id_from_row);
+            pinned.remove_button.set_sensitive(item_id.is_some());
+            if pinned.syncing.get() {
+                return;
+            }
+            if let Some(item_id) = item_id {
+                select_item_id_in_main_list(&list, &scroll, &state, item_id);
+            }
+        });
+    }
+
+    {
+        let list = list.clone();
+        let details = details.clone();
+        let pinned = pinned.clone();
+        let state = state.clone();
+        let expanded = expanded.clone();
+        unpin_button.connect_clicked(move |_| {
+            if let Err(err) = remove_selected_pin(&list, &state, &pinned, &details, expanded.get())
+            {
+                set_footer_message(&state, &format!("Unpin failed: {err}"));
             }
         });
     }
@@ -448,6 +638,7 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
         let footer = footer.clone();
         let detail_revealer = detail_revealer.clone();
         let details = details.clone();
+        let pinned = pinned.clone();
         let state = state.clone();
         let paths = paths.clone();
         let expanded = expanded.clone();
@@ -459,6 +650,7 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
                 &footer,
                 &detail_revealer,
                 &details,
+                &pinned,
                 &state,
                 &paths,
                 &expanded,
@@ -475,6 +667,7 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
         let footer = footer.clone();
         let detail_revealer = detail_revealer.clone();
         let details = details.clone();
+        let pinned = pinned.clone();
         let state = state.clone();
         let paths = paths.clone();
         let expanded = expanded.clone();
@@ -486,6 +679,7 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
                 &footer,
                 &detail_revealer,
                 &details,
+                &pinned,
                 &state,
                 &paths,
                 &expanded,
@@ -502,6 +696,7 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
         let footer = footer.clone();
         let detail_revealer = detail_revealer.clone();
         let details = details.clone();
+        let pinned = pinned.clone();
         let state = state.clone();
         let paths = paths.clone();
         let expanded = expanded.clone();
@@ -513,6 +708,7 @@ fn show_picker(paths: AppPaths, db: Rc<HistoryDb>, items: Vec<HistoryItem>) -> R
                 &footer,
                 &detail_revealer,
                 &details,
+                &pinned,
                 &state,
                 &paths,
                 &expanded,
@@ -568,12 +764,71 @@ fn handle_key_event(
     footer: &Label,
     detail_revealer: &Revealer,
     details: &DetailWidgets,
+    pinned: &PinnedWidgets,
     state: &PickerState,
     paths: &AppPaths,
     expanded: &Rc<Cell<bool>>,
     focus_list_on_move: bool,
     event: &gdk::EventKey,
 ) -> Propagation {
+    if is_pinned_sidebar_toggle_event(event) {
+        let next = !pinned.revealer.reveals_child();
+        pinned.revealer.set_reveal_child(next);
+        if next {
+            pinned.revealer.show_all();
+            render_pinned_list(pinned, state);
+        }
+        return Propagation::Stop;
+    }
+
+    if let Some(slot) = digit_key_to_slot(event.keyval()) {
+        if event.state().contains(ModifierType::CONTROL_MASK) {
+            match assign_selected_to_slot(list, state, pinned, details, expanded.get(), slot) {
+                Ok(()) => set_footer_message(state, &format!("Saved to slot {slot}")),
+                Err(err) => set_footer_message(state, &format!("Slot save failed: {err}")),
+            }
+            return Propagation::Stop;
+        }
+
+        if event.state().contains(ModifierType::MOD1_MASK) {
+            match restore_slot(&state.paths, &state.db, slot) {
+                Ok(()) => close_picker_window(window),
+                Err(err) => set_footer_message(state, &format!("Slot restore failed: {err}")),
+            }
+            return Propagation::Stop;
+        }
+    }
+
+    if event.state().contains(ModifierType::CONTROL_MASK)
+        && event.state().contains(ModifierType::SHIFT_MASK)
+        && matches!(event.keyval(), constants::s | constants::S)
+    {
+        match configure_selected_snippet(list, state, pinned, details, expanded.get()) {
+            Ok(()) => {}
+            Err(err) => set_footer_message(state, &format!("Snippet failed: {err}")),
+        }
+        return Propagation::Stop;
+    }
+
+    if expanded.get()
+        && !event.state().intersects(
+            ModifierType::CONTROL_MASK
+                | ModifierType::MOD1_MASK
+                | ModifierType::MOD4_MASK
+                | ModifierType::SUPER_MASK
+                | ModifierType::META_MASK
+                | ModifierType::HYPER_MASK,
+        )
+    {
+        if let Some(kind) = action_kind_for_key(event.keyval(), details) {
+            match execute_detail_action(kind, list, state, pinned, details, expanded.get()) {
+                Ok(()) => {}
+                Err(err) => set_footer_message(state, &format!("Action failed: {err}")),
+            }
+            return Propagation::Stop;
+        }
+    }
+
     if is_thorough_preview_event(event) {
         if !expanded.get() {
             set_preview_mode(
@@ -662,6 +917,21 @@ fn handle_key_event(
     }
 }
 
+fn digit_key_to_slot(keyval: gdk::keys::Key) -> Option<u8> {
+    match keyval {
+        constants::_1 | constants::KP_1 => Some(1),
+        constants::_2 | constants::KP_2 => Some(2),
+        constants::_3 | constants::KP_3 => Some(3),
+        constants::_4 | constants::KP_4 => Some(4),
+        constants::_5 | constants::KP_5 => Some(5),
+        constants::_6 | constants::KP_6 => Some(6),
+        constants::_7 | constants::KP_7 => Some(7),
+        constants::_8 | constants::KP_8 => Some(8),
+        constants::_9 | constants::KP_9 => Some(9),
+        _ => None,
+    }
+}
+
 fn is_preview_toggle_event(event: &gdk::EventKey) -> bool {
     matches!(event.keyval(), constants::Return | constants::KP_Enter)
         && event.state().contains(ModifierType::SHIFT_MASK)
@@ -670,6 +940,12 @@ fn is_preview_toggle_event(event: &gdk::EventKey) -> bool {
 
 fn is_thorough_preview_event(event: &gdk::EventKey) -> bool {
     matches!(event.keyval(), constants::Right | constants::KP_Right)
+        && event.state().contains(ModifierType::SHIFT_MASK)
+        && has_main_modifier(event.state())
+}
+
+fn is_pinned_sidebar_toggle_event(event: &gdk::EventKey) -> bool {
+    matches!(event.keyval(), constants::Left | constants::KP_Left)
         && event.state().contains(ModifierType::SHIFT_MASK)
         && has_main_modifier(event.state())
 }
@@ -687,14 +963,17 @@ fn render_rows(
     list: &ListBox,
     footer: &Label,
     details: &DetailWidgets,
+    pinned: &PinnedWidgets,
     state: &PickerState,
     expanded: bool,
     query: &str,
 ) {
     let query = query.trim().to_lowercase();
+    *state.query.borrow_mut() = query.clone();
     let selected_id = selected_item_id(list, state);
     let visible = state
         .all_items
+        .borrow()
         .iter()
         .filter(|item| matches_query(item, &query))
         .cloned()
@@ -726,6 +1005,7 @@ fn render_rows(
         list.select_row(Some(&row));
     }
 
+    render_pinned_list(pinned, state);
     refresh_details(list, state, details, expanded);
     list.show_all();
 }
@@ -788,12 +1068,21 @@ fn build_row(item: &HistoryItem, state: &PickerState) -> ListBoxRow {
     top_line.pack_start(&preview, true, true, 0);
     top_line.pack_start(&badge, false, false, 0);
 
-    let meta = Label::new(Some(&format!(
-        "{}  •  {}  •  {}",
-        style.label,
+    let mut meta_parts = vec![
+        style.label.to_string(),
         human_size(item.size_bytes),
-        relative_time(item.created_at)
-    )));
+        relative_time(item.created_at),
+    ];
+    let source = item_source_label(item);
+    if !source.is_empty() {
+        meta_parts.push(source);
+    }
+    let badges = item_context_badges(item);
+    if !badges.is_empty() {
+        meta_parts.push(badges);
+    }
+
+    let meta = Label::new(Some(&meta_parts.join("  •  ")));
     meta.set_xalign(0.0);
     meta.style_context().add_class("fastclip-meta");
 
@@ -869,15 +1158,52 @@ fn supports_thorough_preview(item: &HistoryItem) -> bool {
     item.kind == "image"
 }
 
+fn item_source_label(item: &HistoryItem) -> String {
+    if !item.source_app.trim().is_empty() {
+        item.source_app.clone()
+    } else if !item.source_title.trim().is_empty() {
+        item.source_title.clone()
+    } else {
+        String::new()
+    }
+}
+
+fn item_context_badges(item: &HistoryItem) -> String {
+    let mut parts = Vec::new();
+    if item.pinned {
+        parts.push("pinned".to_string());
+    }
+    if let Some(slot) = item.slot {
+        parts.push(format!("slot {}", slot));
+    }
+    if !item.snippet_trigger.trim().is_empty() {
+        parts.push(item.snippet_trigger.clone());
+    }
+    parts.join("  •  ")
+}
+
 fn apply_detail_theme(details: &DetailWidgets, style: Option<EntryStyle>) {
     for class_name in ENTRY_THEME_CLASSES {
         details.shell.style_context().remove_class(class_name);
+        details
+            .action_panel
+            .style_context()
+            .remove_class(class_name);
+        details.action_list.style_context().remove_class(class_name);
         details.stack.style_context().remove_class(class_name);
         details.image_box.style_context().remove_class(class_name);
     }
 
     if let Some(style) = style {
         details.shell.style_context().add_class(style.row_class);
+        details
+            .action_panel
+            .style_context()
+            .add_class(style.row_class);
+        details
+            .action_list
+            .style_context()
+            .add_class(style.row_class);
         details.stack.style_context().add_class(style.row_class);
         details.image_box.style_context().add_class(style.row_class);
     }
@@ -890,6 +1216,866 @@ fn update_detail_actions(details: &DetailWidgets, item: Option<&HistoryItem>) {
     let show_secondary = item.is_some_and(supports_thorough_preview);
     details.action_secondary.set_visible(show_secondary);
     details.action_secondary.set_text("Super+Shift+Right deep");
+}
+
+fn clear_action_list(details: &DetailWidgets) {
+    for child in details.action_list.children() {
+        details.action_list.remove(&child);
+    }
+    details.action_items.borrow_mut().clear();
+}
+
+fn action_specs_for_item(item: &HistoryItem, stored: &StoredItem) -> Vec<DetailActionSpec> {
+    let mut actions = vec![DetailActionSpec {
+        kind: DetailActionKind::TogglePin,
+        shortcut: "P",
+        title: if item.pinned { "Unpin" } else { "Pin" }.to_string(),
+        detail: "keep near the top".to_string(),
+    }];
+
+    actions.push(DetailActionSpec {
+        kind: DetailActionKind::AssignSlot,
+        shortcut: "S",
+        title: "Slot".to_string(),
+        detail: item
+            .slot
+            .map(|slot| format!("saved in {slot}"))
+            .unwrap_or_else(|| "save into 1-9".to_string()),
+    });
+
+    if matches!(item.kind.as_str(), "text" | "html") {
+        actions.push(DetailActionSpec {
+            kind: DetailActionKind::AssignSnippet,
+            shortcut: "T",
+            title: "Trigger".to_string(),
+            detail: if item.snippet_trigger.trim().is_empty() {
+                "set a /snippet".to_string()
+            } else {
+                item.snippet_trigger.clone()
+            },
+        });
+        actions.push(DetailActionSpec {
+            kind: DetailActionKind::CopyPlain,
+            shortcut: "A",
+            title: "Plain".to_string(),
+            detail: "copy stripped text".to_string(),
+        });
+        actions.push(DetailActionSpec {
+            kind: DetailActionKind::CopyCode,
+            shortcut: "C",
+            title: "Code".to_string(),
+            detail: "copy fenced block".to_string(),
+        });
+    }
+
+    if item.kind == "files" || item.kind == "uris" {
+        actions.push(DetailActionSpec {
+            kind: DetailActionKind::CopyPaths,
+            shortcut: "F",
+            title: "Paths".to_string(),
+            detail: "copy file paths".to_string(),
+        });
+    }
+
+    if item.kind == "image"
+        || item.kind == "files"
+        || item.kind == "uris"
+        || can_open_item(item, stored)
+    {
+        actions.push(DetailActionSpec {
+            kind: DetailActionKind::Open,
+            shortcut: "O",
+            title: "Open".to_string(),
+            detail: "send to system opener".to_string(),
+        });
+    }
+
+    if item.kind == "image" {
+        if tool_available("tesseract") {
+            actions.push(DetailActionSpec {
+                kind: DetailActionKind::Ocr,
+                shortcut: "X",
+                title: "OCR".to_string(),
+                detail: "extract text".to_string(),
+            });
+        }
+        if tool_available("zbarimg") {
+            actions.push(DetailActionSpec {
+                kind: DetailActionKind::Qr,
+                shortcut: "Q",
+                title: "QR".to_string(),
+                detail: "read QR payload".to_string(),
+            });
+        }
+        if tool_available("swappy") {
+            actions.push(DetailActionSpec {
+                kind: DetailActionKind::Edit,
+                shortcut: "E",
+                title: "Edit".to_string(),
+                detail: "annotate or redact".to_string(),
+            });
+        }
+    }
+
+    actions
+}
+
+fn build_detail_action_row(action: &DetailActionSpec) -> ListBoxRow {
+    let row = ListBoxRow::new();
+    row.style_context().add_class("fastclip-detail-action-row");
+
+    let shell = GtkBox::new(Orientation::Horizontal, 10);
+    shell.set_margin_top(8);
+    shell.set_margin_bottom(8);
+    shell.set_margin_start(10);
+    shell.set_margin_end(10);
+
+    let key = Label::new(Some(action.shortcut));
+    key.style_context().add_class("fastclip-detail-keycap");
+
+    let text = GtkBox::new(Orientation::Vertical, 2);
+    text.set_hexpand(true);
+
+    let title = Label::new(Some(&action.title));
+    title.set_xalign(0.0);
+    title
+        .style_context()
+        .add_class("fastclip-detail-action-title");
+
+    let detail = Label::new(Some(&action.detail));
+    detail.set_xalign(0.0);
+    detail
+        .style_context()
+        .add_class("fastclip-detail-action-meta");
+
+    text.pack_start(&title, false, false, 0);
+    text.pack_start(&detail, false, false, 0);
+    shell.pack_start(&key, false, false, 0);
+    shell.pack_start(&text, true, true, 0);
+    row.add(&shell);
+    row
+}
+
+fn action_kind_for_key(
+    keyval: gdk::keys::Key,
+    details: &DetailWidgets,
+) -> Option<DetailActionKind> {
+    details
+        .action_items
+        .borrow()
+        .iter()
+        .find(|action| matches_action_shortcut(action.kind, keyval))
+        .map(|action| action.kind)
+}
+
+fn matches_action_shortcut(kind: DetailActionKind, keyval: gdk::keys::Key) -> bool {
+    match kind {
+        DetailActionKind::TogglePin => matches!(keyval, constants::p | constants::P),
+        DetailActionKind::AssignSlot => matches!(keyval, constants::s | constants::S),
+        DetailActionKind::AssignSnippet => matches!(keyval, constants::t | constants::T),
+        DetailActionKind::CopyPlain => matches!(keyval, constants::a | constants::A),
+        DetailActionKind::CopyCode => matches!(keyval, constants::c | constants::C),
+        DetailActionKind::CopyPaths => matches!(keyval, constants::f | constants::F),
+        DetailActionKind::Open => matches!(keyval, constants::o | constants::O),
+        DetailActionKind::Ocr => matches!(keyval, constants::x | constants::X),
+        DetailActionKind::Qr => matches!(keyval, constants::q | constants::Q),
+        DetailActionKind::Edit => matches!(keyval, constants::e | constants::E),
+    }
+}
+
+fn footer_label(state: &PickerState) -> Option<Label> {
+    state.footer.borrow().as_ref().cloned()
+}
+
+fn reload_all_items(state: &PickerState) -> Result<()> {
+    *state.all_items.borrow_mut() = state.db.list_items(MENU_LIMIT)?;
+    Ok(())
+}
+
+fn render_pinned_list(pinned: &PinnedWidgets, state: &PickerState) {
+    let selected_id = selected_pinned_item_id(pinned);
+    let items = state
+        .all_items
+        .borrow()
+        .iter()
+        .filter(|item| item.pinned)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    for child in pinned.list.children() {
+        pinned.list.remove(&child);
+    }
+
+    pinned.count.set_text(&items.len().to_string());
+    pinned.remove_button.set_sensitive(!items.is_empty());
+
+    for item in &items {
+        pinned.list.add(&build_pinned_row(item));
+    }
+
+    if let Some(id) = selected_id.or_else(|| items.first().map(|item| item.id)) {
+        sync_pinned_selection(pinned, state, Some(id));
+    }
+
+    pinned.list.show_all();
+}
+
+fn build_pinned_row(item: &HistoryItem) -> ListBoxRow {
+    let style = entry_style(item);
+    let row = ListBoxRow::new();
+    row.set_widget_name(&format!("pin-{}", item.id));
+    row.style_context().add_class("fastclip-pin-row");
+    row.style_context().add_class(style.row_class);
+
+    let shell = GtkBox::new(Orientation::Horizontal, 10);
+    shell.set_margin_top(8);
+    shell.set_margin_bottom(8);
+    shell.set_margin_start(10);
+    shell.set_margin_end(10);
+
+    let badge = Label::new(Some(style.badge));
+    badge.style_context().add_class("fastclip-pin-badge");
+    badge.style_context().add_class(style.badge_class);
+
+    let text = GtkBox::new(Orientation::Vertical, 2);
+    text.set_hexpand(true);
+
+    let preview = Label::new(Some(&item.preview));
+    preview.set_xalign(0.0);
+    preview.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    preview.set_max_width_chars(20);
+    preview.style_context().add_class("fastclip-pin-title");
+
+    let meta = Label::new(Some(&relative_time(item.created_at)));
+    meta.set_xalign(0.0);
+    meta.style_context().add_class("fastclip-pin-meta");
+
+    text.pack_start(&preview, false, false, 0);
+    text.pack_start(&meta, false, false, 0);
+    shell.pack_start(&badge, false, false, 0);
+    shell.pack_start(&text, true, true, 0);
+    row.add(&shell);
+    row
+}
+
+fn pin_item_id_from_row(row: &ListBoxRow) -> Option<i64> {
+    row.widget_name()
+        .strip_prefix("pin-")
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
+fn selected_pinned_item_id(pinned: &PinnedWidgets) -> Option<i64> {
+    pinned
+        .list
+        .selected_row()
+        .and_then(|row| pin_item_id_from_row(&row))
+}
+
+fn sync_pinned_selection(pinned: &PinnedWidgets, state: &PickerState, item_id: Option<i64>) {
+    let Some(item_id) = item_id else {
+        pinned.syncing.set(true);
+        pinned.list.unselect_all();
+        pinned.syncing.set(false);
+        pinned.remove_button.set_sensitive(false);
+        return;
+    };
+
+    if !state
+        .all_items
+        .borrow()
+        .iter()
+        .any(|item| item.id == item_id && item.pinned)
+    {
+        pinned.syncing.set(true);
+        pinned.list.unselect_all();
+        pinned.syncing.set(false);
+        pinned.remove_button.set_sensitive(false);
+        return;
+    }
+
+    pinned.syncing.set(true);
+    for child in pinned.list.children() {
+        let Some(row) = child.downcast_ref::<ListBoxRow>() else {
+            continue;
+        };
+        if pin_item_id_from_row(row) == Some(item_id) {
+            pinned.list.select_row(Some(row));
+            pinned.syncing.set(false);
+            pinned.remove_button.set_sensitive(true);
+            return;
+        }
+    }
+    pinned.syncing.set(false);
+
+    pinned.remove_button.set_sensitive(false);
+}
+
+fn select_item_id_in_main_list(
+    list: &ListBox,
+    scroll: &ScrolledWindow,
+    state: &PickerState,
+    item_id: i64,
+) {
+    let Some(index) = state
+        .filtered_items
+        .borrow()
+        .iter()
+        .position(|item| item.id == item_id)
+    else {
+        set_footer_message(state, "Pinned item is outside the current search.");
+        return;
+    };
+
+    if let Some(row) = list.row_at_index(index as i32) {
+        list.select_row(Some(&row));
+        scroll_row_into_view(scroll, &row);
+    }
+}
+
+fn remove_selected_pin(
+    list: &ListBox,
+    state: &PickerState,
+    pinned: &PinnedWidgets,
+    details: &DetailWidgets,
+    expanded: bool,
+) -> Result<()> {
+    let item_id =
+        selected_pinned_item_id(pinned).ok_or_else(|| anyhow!("no pinned item selected"))?;
+    state.db.set_pin(item_id, false)?;
+    rerender_current_query(list, state, pinned, details, expanded);
+    set_footer_message(state, "Pin removed");
+    Ok(())
+}
+
+fn set_footer_message(state: &PickerState, message: &str) {
+    if let Some(footer) = footer_label(state) {
+        footer.set_text(message);
+    }
+}
+
+fn rerender_current_query(
+    list: &ListBox,
+    state: &PickerState,
+    pinned: &PinnedWidgets,
+    details: &DetailWidgets,
+    expanded: bool,
+) {
+    let _ = reload_all_items(state);
+    if let Some(footer) = footer_label(state) {
+        let query = state.query.borrow().clone();
+        render_rows(list, &footer, details, pinned, state, expanded, &query);
+    }
+}
+
+fn close_picker_window(window: &Window) {
+    window.close();
+    gtk::main_quit();
+}
+
+fn selected_item(list: &ListBox, state: &PickerState) -> Result<HistoryItem> {
+    let index = list
+        .selected_row()
+        .map(|row| row.index() as usize)
+        .ok_or_else(|| anyhow!("no clipboard item selected"))?;
+
+    state
+        .filtered_items
+        .borrow()
+        .get(index)
+        .cloned()
+        .ok_or_else(|| anyhow!("selected clipboard row is out of range"))
+}
+
+fn assign_selected_to_slot(
+    list: &ListBox,
+    state: &PickerState,
+    pinned: &PinnedWidgets,
+    details: &DetailWidgets,
+    expanded: bool,
+    slot: u8,
+) -> Result<()> {
+    let item = selected_item(list, state)?;
+    state.db.assign_slot(slot, item.id)?;
+    rerender_current_query(list, state, pinned, details, expanded);
+    Ok(())
+}
+
+fn restore_slot(paths: &AppPaths, db: &HistoryDb, slot: u8) -> Result<()> {
+    let item_id = db
+        .get_slot_item_id(slot)?
+        .ok_or_else(|| anyhow!("slot {slot} is empty"))?;
+    restore_item(paths, item_id)
+}
+
+fn configure_selected_snippet(
+    list: &ListBox,
+    state: &PickerState,
+    pinned: &PinnedWidgets,
+    details: &DetailWidgets,
+    expanded: bool,
+) -> Result<()> {
+    let item = selected_item(list, state)?;
+    if !matches!(item.kind.as_str(), "text" | "html") {
+        anyhow::bail!("snippets only apply to text items");
+    }
+
+    let Some(value) = prompt_snippet_trigger(&state.window, &item.snippet_trigger) else {
+        return Ok(());
+    };
+    let normalized = normalize_snippet_trigger(&value)
+        .ok_or_else(|| anyhow!("snippet trigger must have at least one character"))?;
+
+    if normalized.is_empty() {
+        state.db.clear_snippet_trigger(item.id)?;
+    } else {
+        state.db.set_snippet_trigger(item.id, &normalized)?;
+    }
+
+    rerender_current_query(list, state, pinned, details, expanded);
+    Ok(())
+}
+
+fn set_clipboard_payload(paths: &AppPaths, target: &str, data: Vec<u8>) -> Result<()> {
+    match send_request(
+        &paths.socket_path,
+        &Request::SetClipboard {
+            target: target.to_string(),
+            data,
+        },
+    )? {
+        Response::Ok => Ok(()),
+        Response::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!("daemon returned an unexpected response")),
+    }
+}
+
+fn set_clipboard_text(paths: &AppPaths, text: &str) -> Result<()> {
+    set_clipboard_payload(paths, "UTF8_STRING", text.as_bytes().to_vec())
+}
+
+fn normalize_snippet_trigger(trigger: &str) -> Option<String> {
+    let trimmed = trigger.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+
+    let mut normalized = trimmed.to_string();
+    if !normalized.starts_with('/') {
+        normalized.insert(0, '/');
+    }
+
+    if normalized.len() < 2 {
+        return None;
+    }
+
+    Some(normalized)
+}
+
+fn prompt_slot_assignment(parent: &Window, current: Option<u8>) -> Option<u8> {
+    let dialog = Dialog::new();
+    dialog.set_title("Save Slot");
+    dialog.set_transient_for(Some(parent));
+    dialog.set_modal(true);
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.add_button("Save", ResponseType::Ok);
+
+    let body = dialog.content_area();
+    body.set_spacing(10);
+
+    let label = Label::new(Some("Choose a slot from 1 to 9."));
+    label.set_xalign(0.0);
+
+    let entry = Entry::new();
+    entry.set_placeholder_text(Some("1-9"));
+    if let Some(slot) = current {
+        entry.set_text(&slot.to_string());
+    }
+
+    body.pack_start(&label, false, false, 0);
+    body.pack_start(&entry, false, false, 0);
+    dialog.show_all();
+
+    let response = dialog.run();
+    let value = entry.text().trim().parse::<u8>().ok();
+    dialog.close();
+
+    (response == ResponseType::Ok).then_some(value).flatten()
+}
+
+fn prompt_snippet_trigger(parent: &Window, current: &str) -> Option<String> {
+    let dialog = Dialog::new();
+    dialog.set_title("Snippet Trigger");
+    dialog.set_transient_for(Some(parent));
+    dialog.set_modal(true);
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.add_button("Save", ResponseType::Ok);
+
+    let body = dialog.content_area();
+    body.set_spacing(10);
+
+    let label = Label::new(Some("Set a slash trigger like /sig. Leave blank to clear."));
+    label.set_xalign(0.0);
+
+    let entry = Entry::new();
+    entry.set_placeholder_text(Some("/sig"));
+    entry.set_text(current);
+
+    body.pack_start(&label, false, false, 0);
+    body.pack_start(&entry, false, false, 0);
+    dialog.show_all();
+
+    let response = dialog.run();
+    let value = entry.text().to_string();
+    dialog.close();
+
+    (response == ResponseType::Ok).then_some(value)
+}
+
+fn text_payload_for_item(item: &HistoryItem, stored: &StoredItem) -> String {
+    match item.kind.as_str() {
+        "files" | "uris" => path_text_for_item(item, stored),
+        "html" => strip_html_tags(&String::from_utf8_lossy(&stored.data)),
+        _ => String::from_utf8_lossy(&stored.data).to_string(),
+    }
+}
+
+fn code_block_text(text: &str) -> String {
+    format!("```\n{}\n```", text.trim_end())
+}
+
+fn path_text_for_item(item: &HistoryItem, stored: &StoredItem) -> String {
+    if item.kind == "files" || item.kind == "uris" {
+        extract_uri_lines(stored)
+            .into_iter()
+            .map(|entry| uri_to_path_or_value(&entry))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    }
+}
+
+fn extract_uri_lines(stored: &StoredItem) -> Vec<String> {
+    let text = String::from_utf8_lossy(&stored.data);
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter(|line| *line != "copy" && *line != "cut")
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
+fn uri_to_path_or_value(entry: &str) -> String {
+    if let Some(value) = entry.strip_prefix("file://") {
+        percent_decode(value)
+    } else {
+        entry.to_string()
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    decoded.push(byte);
+                    index += 3;
+                    continue;
+                }
+            }
+        }
+
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+
+    String::from_utf8_lossy(&decoded).to_string()
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut inside_tag = false;
+
+    for ch in html.chars() {
+        match ch {
+            '<' => inside_tag = true,
+            '>' => inside_tag = false,
+            _ if !inside_tag => text.push(ch),
+            _ => {}
+        }
+    }
+
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_probable_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+fn open_target_for_item(
+    state: &PickerState,
+    item: &HistoryItem,
+    stored: &StoredItem,
+) -> Result<()> {
+    let target = match item.kind.as_str() {
+        "files" | "uris" => extract_uri_lines(stored)
+            .into_iter()
+            .next()
+            .map(|entry| uri_to_path_or_value(&entry)),
+        "image" => Some(write_temp_item_file(&state.paths, item, &stored.data)?),
+        "html" | "text" => {
+            let text = text_payload_for_item(item, stored);
+            is_probable_url(&text).then_some(text.trim().to_string())
+        }
+        _ => None,
+    }
+    .ok_or_else(|| anyhow!("nothing openable was found for this item"))?;
+
+    Command::new("xdg-open")
+        .arg(&target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to open {target}"))?;
+    Ok(())
+}
+
+fn can_open_item(item: &HistoryItem, stored: &StoredItem) -> bool {
+    match item.kind.as_str() {
+        "image" | "files" | "uris" => true,
+        "html" | "text" => is_probable_url(&text_payload_for_item(item, stored)),
+        _ => false,
+    }
+}
+
+fn run_qr_action(state: &PickerState, item: &HistoryItem, stored: &StoredItem) -> Result<()> {
+    let image_path = write_temp_item_file(&state.paths, item, &stored.data)?;
+    let output = Command::new("zbarimg")
+        .args(["--quiet", "--raw", &image_path])
+        .output()
+        .context("failed to run zbarimg")?;
+
+    if !output.status.success() {
+        return Err(anyhow!("no QR code was detected in this image"));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        return Err(anyhow!("no QR code payload was returned"));
+    }
+
+    set_clipboard_text(&state.paths, &text)
+}
+
+fn run_ocr_action(state: &PickerState, item: &HistoryItem, stored: &StoredItem) -> Result<()> {
+    if !tool_available("tesseract") {
+        return Err(anyhow!("tesseract is not installed"));
+    }
+
+    let image_path = write_temp_item_file(&state.paths, item, &stored.data)?;
+    let output = Command::new("tesseract")
+        .args([&image_path, "stdout"])
+        .output()
+        .context("failed to run tesseract")?;
+
+    if !output.status.success() {
+        return Err(anyhow!("OCR failed for this image"));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        return Err(anyhow!("OCR returned no text"));
+    }
+
+    set_clipboard_text(&state.paths, &text)
+}
+
+fn run_edit_action(state: &PickerState, item: &HistoryItem, stored: &StoredItem) -> Result<()> {
+    if !tool_available("swappy") {
+        return Err(anyhow!("swappy is not installed"));
+    }
+
+    let input = write_temp_item_file(&state.paths, item, &stored.data)?;
+    let output = temp_output_path(&state.paths, item, "edited.png");
+    let status = Command::new("swappy")
+        .args(["-f", &input, "-o", output.to_string_lossy().as_ref()])
+        .status()
+        .context("failed to launch swappy")?;
+
+    if !status.success() {
+        return Err(anyhow!("annotation was cancelled"));
+    }
+
+    let bytes = fs::read(&output)
+        .with_context(|| format!("failed to read edited image {}", output.display()))?;
+    set_clipboard_payload(&state.paths, "image/png", bytes)
+}
+
+fn write_temp_item_file(paths: &AppPaths, item: &HistoryItem, bytes: &[u8]) -> Result<String> {
+    paths.ensure_dirs()?;
+    let path = temp_output_path(paths, item, item_file_extension(&item.target));
+    fs::write(&path, bytes).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+fn temp_output_path(paths: &AppPaths, item: &HistoryItem, suffix: &str) -> PathBuf {
+    paths
+        .runtime_dir
+        .join(format!("fastclip-{}-{suffix}", item.id))
+}
+
+fn item_file_extension(target: &str) -> &str {
+    match target {
+        "image/png" => "preview.png",
+        "image/jpeg" => "preview.jpg",
+        "image/webp" => "preview.webp",
+        "image/gif" => "preview.gif",
+        "image/bmp" => "preview.bmp",
+        "image/tiff" => "preview.tiff",
+        _ => "preview.bin",
+    }
+}
+
+fn tool_available(name: &str) -> bool {
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .any(|dir| dir.join(name).exists())
+}
+
+fn rebuild_detail_action_list(
+    _list: &ListBox,
+    _state: &PickerState,
+    details: &DetailWidgets,
+    item: &HistoryItem,
+    stored: &StoredItem,
+) {
+    let actions = action_specs_for_item(item, stored);
+    clear_action_list(details);
+    *details.action_items.borrow_mut() = actions.clone();
+
+    for action in actions {
+        details.action_list.add(&build_detail_action_row(&action));
+    }
+
+    if let Some(row) = details.action_list.row_at_index(0) {
+        details.action_list.select_row(Some(&row));
+    }
+
+    details.action_list.show_all();
+}
+
+fn execute_detail_action_index(
+    index: usize,
+    list: &ListBox,
+    state: &PickerState,
+    pinned: &PinnedWidgets,
+    details: &DetailWidgets,
+    expanded: bool,
+) -> Result<()> {
+    let action = details
+        .action_items
+        .borrow()
+        .get(index)
+        .cloned()
+        .ok_or_else(|| anyhow!("action index was out of range"))?;
+    execute_detail_action(action.kind, list, state, pinned, details, expanded)
+}
+
+fn execute_detail_action(
+    kind: DetailActionKind,
+    list: &ListBox,
+    state: &PickerState,
+    pinned: &PinnedWidgets,
+    details: &DetailWidgets,
+    expanded: bool,
+) -> Result<()> {
+    let item = selected_item(list, state)?;
+    let stored = state
+        .db
+        .get_item(item.id)?
+        .ok_or_else(|| anyhow!("selected item is no longer available"))?;
+
+    match kind {
+        DetailActionKind::TogglePin => {
+            let now_pinned = state.db.toggle_pin(item.id)?;
+            rerender_current_query(list, state, pinned, details, expanded);
+            set_footer_message(state, if now_pinned { "Pinned" } else { "Unpinned" });
+            Ok(())
+        }
+        DetailActionKind::AssignSlot => {
+            let Some(slot) = prompt_slot_assignment(&state.window, item.slot) else {
+                return Ok(());
+            };
+            state.db.assign_slot(slot, item.id)?;
+            rerender_current_query(list, state, pinned, details, expanded);
+            set_footer_message(state, &format!("Saved to slot {slot}"));
+            Ok(())
+        }
+        DetailActionKind::AssignSnippet => {
+            if !matches!(item.kind.as_str(), "text" | "html") {
+                anyhow::bail!("snippets only apply to text items");
+            }
+            let Some(value) = prompt_snippet_trigger(&state.window, &item.snippet_trigger) else {
+                return Ok(());
+            };
+            let Some(normalized) = normalize_snippet_trigger(&value) else {
+                anyhow::bail!("snippet trigger must have at least one character");
+            };
+            if normalized.is_empty() {
+                state.db.clear_snippet_trigger(item.id)?;
+                set_footer_message(state, "Snippet cleared");
+            } else {
+                state.db.set_snippet_trigger(item.id, &normalized)?;
+                set_footer_message(state, &format!("Snippet set: {normalized}"));
+            }
+            rerender_current_query(list, state, pinned, details, expanded);
+            Ok(())
+        }
+        DetailActionKind::CopyPlain => {
+            set_clipboard_text(&state.paths, &text_payload_for_item(&item, &stored))?;
+            close_picker_window(&state.window);
+            Ok(())
+        }
+        DetailActionKind::CopyCode => {
+            set_clipboard_text(
+                &state.paths,
+                &code_block_text(&text_payload_for_item(&item, &stored)),
+            )?;
+            close_picker_window(&state.window);
+            Ok(())
+        }
+        DetailActionKind::CopyPaths => {
+            set_clipboard_text(&state.paths, &path_text_for_item(&item, &stored))?;
+            close_picker_window(&state.window);
+            Ok(())
+        }
+        DetailActionKind::Open => open_target_for_item(state, &item, &stored),
+        DetailActionKind::Ocr => {
+            run_ocr_action(state, &item, &stored)?;
+            close_picker_window(&state.window);
+            Ok(())
+        }
+        DetailActionKind::Qr => {
+            run_qr_action(state, &item, &stored)?;
+            close_picker_window(&state.window);
+            Ok(())
+        }
+        DetailActionKind::Edit => {
+            run_edit_action(state, &item, &stored)?;
+            close_picker_window(&state.window);
+            Ok(())
+        }
+    }
 }
 
 fn row_thumbnail_for_item(state: &PickerState, item: &HistoryItem) -> Option<Pixbuf> {
@@ -930,6 +2116,7 @@ fn refresh_details(
         details.placeholder.set_text("Preview off");
         details.stack.set_visible_child_name("placeholder");
         update_detail_actions(details, None);
+        clear_action_list(details);
         return;
     }
 
@@ -947,6 +2134,7 @@ fn refresh_details(
         set_detail_text(&details.text, "");
         details.stack.set_visible_child_name("placeholder");
         update_detail_actions(details, None);
+        clear_action_list(details);
         return;
     };
 
@@ -958,12 +2146,20 @@ fn refresh_details(
     update_detail_actions(details, Some(&item));
 
     details.title.set_text(&item.preview);
-    let meta = format!(
-        "{}  •  {}  •  {}",
-        style.label,
+    let mut meta_parts = vec![
+        style.label.to_string(),
         human_size(item.size_bytes),
-        relative_time(item.created_at)
-    );
+        relative_time(item.created_at),
+    ];
+    let source = item_source_label(&item);
+    if !source.is_empty() {
+        meta_parts.push(source);
+    }
+    let badges = item_context_badges(&item);
+    if !badges.is_empty() {
+        meta_parts.push(badges);
+    }
+    let meta = meta_parts.join("  •  ");
     details.meta.set_text(&meta);
 
     match state.db.get_item(item.id) {
@@ -983,6 +2179,7 @@ fn refresh_details(
                 set_detail_text(&details.text, &detail_text_from_item(&item, &stored));
                 details.stack.set_visible_child_name("text");
             }
+            rebuild_detail_action_list(list, state, details, &item, &stored);
         }
         Ok(None) => {
             apply_detail_theme(details, None);
@@ -991,6 +2188,7 @@ fn refresh_details(
             details.meta.set_text("");
             details.placeholder.set_text("Unavailable");
             details.stack.set_visible_child_name("placeholder");
+            clear_action_list(details);
         }
         Err(err) => {
             apply_detail_theme(details, None);
@@ -1002,6 +2200,7 @@ fn refresh_details(
                 err.to_string().replace('\n', " ")
             ));
             details.stack.set_visible_child_name("placeholder");
+            clear_action_list(details);
         }
     }
 }
@@ -1146,6 +2345,13 @@ fn matches_query(item: &HistoryItem, query: &str) -> bool {
     item.preview.to_lowercase().contains(query)
         || item.kind.to_lowercase().contains(query)
         || item.id.to_string().contains(query)
+        || item.source_app.to_lowercase().contains(query)
+        || item.source_title.to_lowercase().contains(query)
+        || item.snippet_trigger.to_lowercase().contains(query)
+        || item
+            .slot
+            .map(|slot| format!("slot {slot}").contains(query))
+            .unwrap_or(false)
 }
 
 fn move_selection(list: &ListBox, delta: i32, focus_row: bool) {
@@ -1294,6 +2500,9 @@ fn set_preview_mode(
             if let Some(row) = list.row_at_index(0) {
                 list.select_row(Some(&row));
             }
+        }
+        if let Some(row) = list.selected_row() {
+            row.grab_focus();
         }
     }
     update_footer(footer, state.filtered_items.borrow().len(), next);
@@ -2172,6 +3381,72 @@ fn install_css() -> Result<()> {
                     box-shadow: 0 0 0 2px rgba(159, 183, 255, 0.10), 0 0 18px rgba(95, 125, 255, 0.10);
                 }
 
+                .fastclip-pins-shell {
+                    background-image: linear-gradient(180deg, rgba(16, 20, 28, 0.92), rgba(8, 10, 14, 0.92));
+                    border: 1px solid rgba(108, 164, 255, 0.10);
+                    border-radius: 14px;
+                    padding: 12px;
+                    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+                }
+
+                .fastclip-pins-title {
+                    color: #f2f5fb;
+                    font-size: 13px;
+                    font-weight: 700;
+                }
+
+                .fastclip-pins-count {
+                    color: rgba(203, 212, 227, 0.70);
+                    font-size: 11px;
+                }
+
+                .fastclip-pins-remove {
+                    color: #eef4ff;
+                    background-image: linear-gradient(135deg, rgba(34, 42, 58, 0.96), rgba(15, 19, 27, 0.96));
+                    border: 1px solid rgba(115, 170, 255, 0.14);
+                    border-radius: 999px;
+                    padding: 4px 10px;
+                }
+
+                .fastclip-pins-list,
+                .fastclip-pins-scroll {
+                    background: transparent;
+                    border: none;
+                }
+
+                .fastclip-pin-row {
+                    background-color: rgba(255, 255, 255, 0.02);
+                    border: 1px solid transparent;
+                    border-radius: 12px;
+                    margin: 0 0 6px 0;
+                }
+
+                .fastclip-pin-row:selected,
+                .fastclip-pin-row:selected:focus,
+                .fastclip-pin-row:hover {
+                    background-image: linear-gradient(135deg, rgba(91, 138, 255, 0.13), rgba(62, 214, 205, 0.08));
+                    border-color: rgba(113, 167, 255, 0.18);
+                }
+
+                .fastclip-pin-badge {
+                    padding: 3px 7px;
+                    border-radius: 999px;
+                    font-size: 9px;
+                    font-weight: 900;
+                    letter-spacing: 0.10em;
+                }
+
+                .fastclip-pin-title {
+                    color: #f3f6fb;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+
+                .fastclip-pin-meta {
+                    color: rgba(203, 210, 223, 0.60);
+                    font-size: 10px;
+                }
+
                 .fastclip-scroll,
                 .fastclip-list,
                 .fastclip-detail-text-scroll {
@@ -2384,6 +3659,19 @@ fn install_css() -> Result<()> {
                     margin-bottom: 2px;
                 }
 
+                .fastclip-detail-action-panel {
+                    background-image: linear-gradient(180deg, rgba(14, 17, 24, 0.86), rgba(8, 10, 14, 0.74));
+                    border: 1px solid rgba(113, 167, 255, 0.10);
+                    border-radius: 12px;
+                    padding: 6px;
+                    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+                }
+
+                .fastclip-detail-action-list {
+                    background: transparent;
+                    border: none;
+                }
+
                 .fastclip-detail-pill {
                     padding: 4px 10px;
                     border-radius: 999px;
@@ -2402,6 +3690,42 @@ fn install_css() -> Result<()> {
                     color: #e4ddff;
                     background-image: linear-gradient(135deg, rgba(172, 124, 255, 0.22), rgba(87, 144, 255, 0.12));
                     border: 1px solid rgba(148, 138, 255, 0.22);
+                }
+
+                .fastclip-detail-action-row {
+                    background-color: rgba(255, 255, 255, 0.02);
+                    border: 1px solid transparent;
+                    border-radius: 10px;
+                    margin: 0 0 6px 0;
+                }
+
+                .fastclip-detail-action-row:selected,
+                .fastclip-detail-action-row:selected:focus,
+                .fastclip-detail-action-row:hover {
+                    background-image: linear-gradient(135deg, rgba(90, 136, 255, 0.14), rgba(66, 210, 203, 0.08));
+                    border-color: rgba(113, 167, 255, 0.18);
+                }
+
+                .fastclip-detail-keycap {
+                    color: #e9efff;
+                    background-image: linear-gradient(135deg, rgba(55, 74, 114, 0.96), rgba(22, 32, 48, 0.96));
+                    border: 1px solid rgba(118, 176, 255, 0.20);
+                    border-radius: 999px;
+                    padding: 4px 8px;
+                    font-size: 10px;
+                    font-weight: 900;
+                    letter-spacing: 0.12em;
+                }
+
+                .fastclip-detail-action-title {
+                    color: #f3f6fb;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+
+                .fastclip-detail-action-meta {
+                    color: rgba(203, 210, 223, 0.62);
+                    font-size: 10px;
                 }
 
                 .fastclip-detail-stack {

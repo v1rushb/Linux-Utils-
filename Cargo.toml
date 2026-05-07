@@ -29,3 +29,7 @@ path = "src/bin/fastclip-menu.rs"
 [[bin]]
 name = "fastclip-hotkeyd"
 path = "src/bin/fastclip-hotkeyd.rs"
+
+[[bin]]
+name = "fastclipctl"
+path = "src/bin/fastclipctl.rs"

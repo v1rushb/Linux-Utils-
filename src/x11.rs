@@ -33,6 +33,10 @@ struct Atoms {
     image_bmp: Atom,
     image_tiff: Atom,
     text_html: Atom,
+    net_active_window: Atom,
+    net_wm_name: Atom,
+    wm_name: Atom,
+    wm_class: Atom,
 }
 
 #[derive(Debug)]
@@ -49,6 +53,7 @@ pub fn run_monitor(tx: Sender<CapturedItem>) -> Result<()> {
 
 struct X11Monitor {
     conn: RustConnection,
+    root: Window,
     window: Window,
     atoms: Atoms,
 }
@@ -57,6 +62,7 @@ impl X11Monitor {
     fn new() -> Result<Self> {
         let (conn, screen_num) = RustConnection::connect(None)?;
         let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
         let window = conn.generate_id()?;
 
         conn.create_window(
@@ -94,6 +100,10 @@ impl X11Monitor {
             image_bmp: intern_atom(&conn, "image/bmp")?,
             image_tiff: intern_atom(&conn, "image/tiff")?,
             text_html: intern_atom(&conn, "text/html")?,
+            net_active_window: intern_atom(&conn, "_NET_ACTIVE_WINDOW")?,
+            net_wm_name: intern_atom(&conn, "_NET_WM_NAME")?,
+            wm_name: intern_atom(&conn, "WM_NAME")?,
+            wm_class: intern_atom(&conn, "WM_CLASS")?,
         };
 
         xfixes::query_version(&conn, 5, 0)?.reply()?;
@@ -110,6 +120,7 @@ impl X11Monitor {
 
         Ok(Self {
             conn,
+            root,
             window,
             atoms,
         })
@@ -175,7 +186,83 @@ impl X11Monitor {
             return Ok(None);
         }
 
-        Ok(CapturedItem::from_target(name, payload.data))
+        let (source_app, source_title) = self.capture_source_context();
+        Ok(CapturedItem::from_target_with_source(
+            name,
+            payload.data,
+            &source_app,
+            &source_title,
+        ))
+    }
+
+    fn capture_source_context(&self) -> (String, String) {
+        let Some(window) = self.active_window().ok().flatten() else {
+            return (String::new(), String::new());
+        };
+
+        let source_app = self.read_window_class(window).unwrap_or_default();
+        let source_title = self.read_window_title(window).unwrap_or_default();
+        (source_app, source_title)
+    }
+
+    fn active_window(&self) -> Result<Option<Window>> {
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atoms.net_active_window,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )?
+            .reply()?;
+
+        let Some(mut values) = reply.value32() else {
+            return Ok(None);
+        };
+
+        Ok(values.next().map(Window::from))
+    }
+
+    fn read_window_class(&self, window: Window) -> Result<String> {
+        let reply = self
+            .conn
+            .get_property(false, window, self.atoms.wm_class, AtomEnum::STRING, 0, 256)?
+            .reply()?;
+
+        if reply.value.is_empty() {
+            return Ok(String::new());
+        }
+
+        let mut parts = reply
+            .value
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| String::from_utf8(part.to_vec()).ok());
+
+        Ok(parts.nth(1).or_else(|| parts.next()).unwrap_or_default())
+    }
+
+    fn read_window_title(&self, window: Window) -> Result<String> {
+        for property in [self.atoms.net_wm_name, self.atoms.wm_name] {
+            let reply = self
+                .conn
+                .get_property(false, window, property, AtomEnum::ANY, 0, 2048)?
+                .reply()?;
+            if reply.value.is_empty() {
+                continue;
+            }
+
+            if let Ok(text) = String::from_utf8(reply.value) {
+                let trimmed = text.trim_matches(char::from(0)).trim().to_string();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed);
+                }
+            }
+        }
+
+        Ok(String::new())
     }
 
     fn read_target_atoms(&mut self, timestamp: u32) -> Result<Vec<Atom>> {

@@ -15,6 +15,8 @@ pub struct CapturedItem {
     pub preview: String,
     pub digest: String,
     pub size_bytes: usize,
+    pub source_app: String,
+    pub source_title: String,
     pub data: Vec<u8>,
 }
 
@@ -27,6 +29,16 @@ pub struct HistoryItem {
     pub target: String,
     pub preview: String,
     pub size_bytes: usize,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub source_app: String,
+    #[serde(default)]
+    pub source_title: String,
+    #[serde(default)]
+    pub snippet_trigger: String,
+    #[serde(default)]
+    pub slot: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +49,15 @@ pub struct StoredItem {
 
 impl CapturedItem {
     pub fn from_target(target: &str, data: Vec<u8>) -> Option<Self> {
+        Self::from_target_with_source(target, data, "", "")
+    }
+
+    pub fn from_target_with_source(
+        target: &str,
+        data: Vec<u8>,
+        source_app: &str,
+        source_title: &str,
+    ) -> Option<Self> {
         if data.is_empty() || data.len() > MAX_CAPTURE_BYTES {
             return None;
         }
@@ -52,6 +73,8 @@ impl CapturedItem {
             preview,
             digest,
             size_bytes: data.len(),
+            source_app: source_app.to_string(),
+            source_title: source_title.to_string(),
             data,
         })
     }
