@@ -23,6 +23,8 @@ pub struct HistoryItem {
     pub id: i64,
     pub created_at: i64,
     pub kind: String,
+    #[serde(default)]
+    pub target: String,
     pub preview: String,
     pub size_bytes: usize,
 }

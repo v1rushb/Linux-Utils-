@@ -73,7 +73,7 @@ impl HistoryDb {
         let limit = limit.clamp(1, MAX_HISTORY_ITEMS);
         let mut statement = self.conn.prepare(
             "
-            SELECT id, created_at, kind, preview, size_bytes
+            SELECT id, created_at, kind, target, preview, size_bytes
             FROM items
             ORDER BY id DESC
             LIMIT ?1
@@ -85,8 +85,9 @@ impl HistoryDb {
                 id: row.get(0)?,
                 created_at: row.get(1)?,
                 kind: row.get(2)?,
-                preview: row.get(3)?,
-                size_bytes: row.get::<_, i64>(4)? as usize,
+                target: row.get(3)?,
+                preview: row.get(4)?,
+                size_bytes: row.get::<_, i64>(5)? as usize,
             })
         })?;
 
